@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "demo-legend26",
+    "production": "legend26-19ede"
+  }
+}

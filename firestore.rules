@@ -1,0 +1,252 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isRitEmail() {
+      return isSignedIn() &&
+        request.auth.token.email != null &&
+        request.auth.token.email.lower().matches('^[^@\\s]+@([a-z0-9-]+\\.)*ritchennai\\.edu\\.in$');
+    }
+
+    function isVerifiedRitEmail() {
+      return isRitEmail() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isValidRegNo(regNo) {
+      return regNo is string && regNo.matches('^[A-Z0-9]{6,20}$');
+    }
+
+    function isValidPhone(phone) {
+      return phone is string && phone.matches('^[6-9][0-9]{9}$');
+    }
+
+    // Public read of event settings, announcements, and configurable sports limits
+    match /eventConfig/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /sportsConfig/{sportId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /announcements/{announcementId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Optional post-registration WhatsApp community link:
+    // readable only by admins or students who have completed team registration (activeTeamId != null)
+    match /communityConfig/{docId} {
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.activeTeamId != null)
+      );
+      allow write: if isAdmin();
+    }
+
+    // Register-number uniqueness index: prevents duplicate student register numbers
+    match /registerNumbers/{regNo} {
+      allow get: if isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isRitEmail()
+        && isValidRegNo(regNo)
+        && !exists(/databases/$(database)/documents/registerNumbers/$(regNo))
+        && request.resource.data.uid == request.auth.uid;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Student profiles: RIT email required on creation; role/email/registerNumber immutable by students;
+    // activeTeamId can ONLY change when backed by a corresponding atomic team state change (getAfter/existsAfter)
+    match /users/{userId} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+
+      allow create: if isRitEmail()
+        && request.auth.uid == userId
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.email == request.auth.token.email.lower()
+        && isValidRegNo(request.resource.data.registerNumber)
+        && (!('phone' in request.resource.data) || isValidPhone(request.resource.data.phone))
+        && existsAfter(/databases/$(database)/documents/registerNumbers/$(request.resource.data.registerNumber))
+        && getAfter(/databases/$(database)/documents/registerNumbers/$(request.resource.data.registerNumber)).data.uid == request.auth.uid
+        && request.resource.data.role == 'student'
+        && request.resource.data.activeTeamId == null;
+
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        (
+          request.auth.uid == userId &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.uid == resource.data.uid &&
+          request.resource.data.email == resource.data.email &&
+          request.resource.data.registerNumber == resource.data.registerNumber &&
+          (
+            // Profile fields updated without altering activeTeamId
+            request.resource.data.activeTeamId == resource.data.activeTeamId ||
+            // Joining/creating a team: activeTeamId must exist after transaction and include this user (verified RIT email required)
+            (isVerifiedRitEmail() &&
+             resource.data.activeTeamId == null &&
+             request.resource.data.activeTeamId != null &&
+             existsAfter(/databases/$(database)/documents/teams/$(request.resource.data.activeTeamId)) &&
+             (request.auth.uid in getAfter(/databases/$(database)/documents/teams/$(request.resource.data.activeTeamId)).data.memberIds)) ||
+            // Leaving/disbanding a team: user must no longer be in that team after transaction
+            (resource.data.activeTeamId != null &&
+             request.resource.data.activeTeamId == null &&
+             (!existsAfter(/databases/$(database)/documents/teams/$(resource.data.activeTeamId)) ||
+              !(request.auth.uid in getAfter(/databases/$(database)/documents/teams/$(resource.data.activeTeamId)).data.memberIds)))
+          )
+        ) ||
+        // Team leader removing a member clears that member's activeTeamId atomically
+        (
+          resource.data.activeTeamId != null &&
+          exists(/databases/$(database)/documents/teams/$(resource.data.activeTeamId)) &&
+          get(/databases/$(database)/documents/teams/$(resource.data.activeTeamId)).data.leaderUid == request.auth.uid &&
+          request.resource.data.activeTeamId == null &&
+          request.resource.data.activeTeamName == null &&
+          request.resource.data.activeSport == null &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.uid == resource.data.uid &&
+          request.resource.data.email == resource.data.email &&
+          request.resource.data.registerNumber == resource.data.registerNumber &&
+          (!existsAfter(/databases/$(database)/documents/teams/$(resource.data.activeTeamId)) ||
+           !(userId in getAfter(/databases/$(database)/documents/teams/$(resource.data.activeTeamId)).data.memberIds))
+        )
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // Invitation code lookup index: single-document get only (no collection listing!)
+    match /inviteCodes/{code} {
+      allow get: if isVerifiedRitEmail() || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isVerifiedRitEmail()
+        && !exists(/databases/$(database)/documents/inviteCodes/$(code))
+        && request.resource.data.leaderUid == request.auth.uid
+        && existsAfter(/databases/$(database)/documents/teams/$(request.resource.data.teamId))
+        && getAfter(/databases/$(database)/documents/teams/$(request.resource.data.teamId)).data.leaderUid == request.auth.uid;
+      allow update: if false;
+      allow delete: if isSignedIn() && (
+        isAdmin() ||
+        (exists(/databases/$(database)/documents/teams/$(resource.data.teamId)) &&
+         get(/databases/$(database)/documents/teams/$(resource.data.teamId)).data.leaderUid == request.auth.uid)
+      );
+    }
+
+    // Sanitized public team summaries for Team Finder (contains NO inviteCode, emails, or UIDs)
+    match /publicTeams/{teamId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && (
+        isAdmin() ||
+        (existsAfter(/databases/$(database)/documents/teams/$(teamId)) &&
+         (request.auth.uid in getAfter(/databases/$(database)/documents/teams/$(teamId)).data.memberIds) &&
+         request.resource.data.memberCount == getAfter(/databases/$(database)/documents/teams/$(teamId)).data.memberIds.size())
+      );
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        (existsAfter(/databases/$(database)/documents/teams/$(teamId)) &&
+         ((request.auth.uid in getAfter(/databases/$(database)/documents/teams/$(teamId)).data.memberIds) ||
+          (exists(/databases/$(database)/documents/teams/$(teamId)) &&
+           request.auth.uid in get(/databases/$(database)/documents/teams/$(teamId)).data.memberIds)) &&
+         request.resource.data.memberCount == getAfter(/databases/$(database)/documents/teams/$(teamId)).data.memberIds.size())
+      );
+      allow delete: if isSignedIn() && (
+        isAdmin() ||
+        (exists(/databases/$(database)/documents/teams/$(teamId)) &&
+         get(/databases/$(database)/documents/teams/$(teamId)).data.leaderUid == request.auth.uid)
+      );
+    }
+
+    // Private team documents (contain inviteCode & member roster): readable ONLY by team members or admins
+    match /teams/{teamId} {
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        request.auth.uid in resource.data.memberIds
+      );
+
+      allow create: if isVerifiedRitEmail()
+        && request.resource.data.leaderUid == request.auth.uid
+        && request.resource.data.memberIds.size() == 1
+        && request.resource.data.members.size() == 1
+        && request.resource.data.memberIds[0] == request.auth.uid
+        && request.resource.data.minSize >= 1
+        && request.resource.data.maxSize >= request.resource.data.minSize
+        && (!exists(/databases/$(database)/documents/sportsConfig/$(request.resource.data.sportId)) ||
+            (get(/databases/$(database)/documents/sportsConfig/$(request.resource.data.sportId)).data.enabled == true &&
+             request.resource.data.minSize == get(/databases/$(database)/documents/sportsConfig/$(request.resource.data.sportId)).data.minSize &&
+             request.resource.data.maxSize == get(/databases/$(database)/documents/sportsConfig/$(request.resource.data.sportId)).data.maxSize))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.activeTeamId == null
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.activeTeamId == teamId;
+
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        // Team leader managing roster (removing members), transferring leadership, or confirming
+        (
+          resource.data.leaderUid == request.auth.uid &&
+          request.resource.data.sportId == resource.data.sportId &&
+          request.resource.data.sportName == resource.data.sportName &&
+          request.resource.data.minSize == resource.data.minSize &&
+          request.resource.data.maxSize == resource.data.maxSize &&
+          request.resource.data.inviteCode == resource.data.inviteCode &&
+          request.resource.data.memberIds.size() <= resource.data.maxSize &&
+          request.resource.data.members.size() == request.resource.data.memberIds.size() &&
+          request.resource.data.memberIds.hasOnly(resource.data.memberIds) &&
+          (request.resource.data.leaderUid in request.resource.data.memberIds) &&
+          (request.resource.data.status != 'confirmed' ||
+           request.resource.data.memberIds.size() >= resource.data.minSize)
+        ) ||
+        // Verified RIT student joining atomically via invite code when recruiting / partially_filled
+        (
+          isVerifiedRitEmail() &&
+          resource.data.status in ['recruiting', 'partially_filled'] &&
+          resource.data.memberIds.size() < resource.data.maxSize &&
+          request.resource.data.leaderUid == resource.data.leaderUid &&
+          request.resource.data.sportId == resource.data.sportId &&
+          request.resource.data.sportName == resource.data.sportName &&
+          request.resource.data.minSize == resource.data.minSize &&
+          request.resource.data.maxSize == resource.data.maxSize &&
+          request.resource.data.inviteCode == resource.data.inviteCode &&
+          !(request.auth.uid in resource.data.memberIds) &&
+          (request.auth.uid in request.resource.data.memberIds) &&
+          request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1 &&
+          request.resource.data.members.size() == request.resource.data.memberIds.size() &&
+          request.resource.data.memberIds.hasAll(resource.data.memberIds) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.activeTeamId == null &&
+          getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.activeTeamId == teamId
+        ) ||
+        // Non-leader member leaving safely
+        (
+          (request.auth.uid in resource.data.memberIds) &&
+          request.auth.uid != resource.data.leaderUid &&
+          request.resource.data.leaderUid == resource.data.leaderUid &&
+          request.resource.data.sportId == resource.data.sportId &&
+          request.resource.data.sportName == resource.data.sportName &&
+          request.resource.data.minSize == resource.data.minSize &&
+          request.resource.data.maxSize == resource.data.maxSize &&
+          request.resource.data.inviteCode == resource.data.inviteCode &&
+          !(request.auth.uid in request.resource.data.memberIds) &&
+          request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1 &&
+          request.resource.data.members.size() == request.resource.data.memberIds.size() &&
+          getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.activeTeamId == null
+        )
+      );
+
+      allow delete: if isSignedIn() && (
+        isAdmin() ||
+        (resource.data.leaderUid == request.auth.uid && resource.data.memberIds.size() <= 1)
+      );
+    }
+  }
+}
